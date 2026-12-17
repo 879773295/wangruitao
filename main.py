@@ -23,6 +23,7 @@ from util.icbhi_util import get_score
 from util.augmentation import SpecAugment
 from util.misc import adjust_learning_rate, warmup_learning_rate, set_optimizer, update_moving_average
 from util.misc import AverageMeter, accuracy, save_model, update_json
+from util.misc import SAM, _get_base_optimizer_cls
 from models import get_backbone_class, Projector
 from method import PatchMixLoss, PatchMixConLoss, PatchMixSupConLoss, FocalLoss
 
@@ -45,6 +46,10 @@ def parse_args():
     
     # optimization
     parser.add_argument('--optimizer', type=str, default='adam')
+    parser.add_argument('--use_sam', action='store_true',
+                        help='use Sharpness-Aware Minimization (SAM) optimizer')
+    parser.add_argument('--sam_rho', type=float, default=0.05,
+                        help='SAM perturbation radius')
     parser.add_argument('--epochs', type=int, default=400)
     parser.add_argument('--max_epochs', type=int, default=None,
                         help='stop training early; LR schedule still follows --epochs (keep high LR profile)')
@@ -365,9 +370,66 @@ def set_model(args):
     projector.cuda()
     
     optim_params = list(model.parameters()) + list(classifier.parameters()) + list(projector.parameters())
-    optimizer = set_optimizer(args, optim_params)
+    if args.use_sam:
+        base_cls, base_kwargs = _get_base_optimizer_cls(args)
+        optimizer = SAM(optim_params, base_cls, rho=args.sam_rho, **base_kwargs)
+        print('Using SAM optimizer (base={}, rho={})'.format(args.optimizer, args.sam_rho))
+    else:
+        optimizer = set_optimizer(args, optim_params)
 
     return model, classifier, projector, criterion, optimizer
+
+
+def _compute_loss(model, classifier, projector, criterion, images, labels, args):
+    """前向 + 损失计算，返回 (loss, output)。SAM 两步更新会调用两次。"""
+    if args.method == 'ce':
+        features = model(images)
+        output = classifier(features)
+        loss = criterion[0](output, labels)
+
+    elif args.method == 'patchmix':
+        if args.model == 'ast_bandaware':
+            features, labels_a, labels_b, lam, index, band_features_src, band_features_mix, band_importance = model(
+                images, y=labels, patch_mix=True, time_domain=args.time_domain
+            )
+            output = classifier(features)
+            loss = criterion[1](output, labels_a, labels_b, lam)
+            if args.use_bandcl:
+                bandcl_loss = model.compute_bandcl_loss(band_features_src, band_features_mix)
+                loss += args.bandcl_weight * bandcl_loss
+        else:
+            mix_images, labels_a, labels_b, lam, index = model(images, y=labels, patch_mix=True, time_domain=args.time_domain)
+            output = classifier(mix_images)
+            loss = criterion[1](output, labels_a, labels_b, lam)
+
+    elif args.method == 'patchmix_cl':
+        features = model(images)
+        output = classifier(features)
+        loss = criterion[0](output, labels)
+
+        if args.use_supcon:
+            proj1 = projector(features)
+            loss += args.alpha * criterion[1](proj1, proj1, labels)
+        else:
+            if args.target_type == 'grad_block':
+                proj1 = deepcopy(features.detach())
+            elif args.target_type == 'grad_flow':
+                proj1 = features
+            elif args.target_type == 'project_block':
+                proj1 = deepcopy(projector(features).detach())
+            elif args.target_type == 'project_flow':
+                proj1 = projector(features)
+
+            if args.model == 'ast_bandaware':
+                mix_images, labels_a, labels_b, lam, index, band_features_src, band_features_mix, band_importance = model(
+                    images, y=labels, patch_mix=True, time_domain=args.time_domain
+                )
+            else:
+                mix_images, labels_a, labels_b, lam, index = model(images, y=labels, patch_mix=True, time_domain=args.time_domain)
+            proj2 = projector(mix_images)
+            loss += args.alpha * criterion[1](proj1, proj2, labels, labels_b, lam, index, args)
+
+    return loss, output
 
 
 def train(train_loader, model, classifier, projector, criterion, optimizer, epoch, args, scaler=None):
@@ -395,69 +457,33 @@ def train(train_loader, model, classifier, projector, criterion, optimizer, epoc
 
         warmup_learning_rate(args, epoch, idx, len(train_loader), optimizer)
 
-        with torch.cuda.amp.autocast():
-            if args.method == 'ce':
-                features = model(images)
-                output = classifier(features)
-                loss = criterion[0](output, labels)
+        if args.use_sam:
+            # SAM 两步更新：full fp32（不 autocast、不用 scaler），与 sam_original 一致
+            loss, output = _compute_loss(model, classifier, projector, criterion, images, labels, args)
 
-            elif args.method == 'patchmix':
-                if args.model == 'ast_bandaware':
-                    # 带四个消融模块的 PatchMix
-                    features, labels_a, labels_b, lam, index, band_features_src, band_features_mix, band_importance = model(
-                        images, y=labels, patch_mix=True, time_domain=args.time_domain
-                    )
-                    output = classifier(features)
-                    loss = criterion[1](output, labels_a, labels_b, lam)
-                    # BandCL Loss（创新点 D）
-                    if args.use_bandcl:
-                        bandcl_loss = model.compute_bandcl_loss(band_features_src, band_features_mix)
-                        loss += args.bandcl_weight * bandcl_loss
-                else:
-                    # 原版 PatchMix
-                    mix_images, labels_a, labels_b, lam, index = model(images, y=labels, patch_mix=True, time_domain=args.time_domain)
-                    output = classifier(mix_images)
-                    loss = criterion[1](output, labels_a, labels_b, lam)
+            losses.update(loss.item(), bsz)
+            [acc1], _ = accuracy(output[:bsz], labels, topk=(1,))
+            top1.update(acc1[0], bsz)
 
-            elif args.method == 'patchmix_cl':
-                features = model(images)
-                output = classifier(features)
-                loss = criterion[0](output, labels)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.first_step(zero_grad=True)
 
-                # 分支：使用 SupCon 还是 PatchMixConLoss
-                if args.use_supcon:
-                    # SupCon: 直接用原图特征做对比学习
-                    proj1 = projector(features)
-                    loss += args.alpha * criterion[1](proj1, proj1, labels)
-                else:
-                    # 原始 PatchMixConLoss
-                    if args.target_type == 'grad_block':
-                        proj1 = deepcopy(features.detach())
-                    elif args.target_type == 'grad_flow':
-                        proj1 = features
-                    elif args.target_type == 'project_block':
-                        proj1 = deepcopy(projector(features).detach())
-                    elif args.target_type == 'project_flow':
-                        proj1 = projector(features)
+            loss2, _ = _compute_loss(model, classifier, projector, criterion, images, labels, args)
+            loss2.backward()
+            optimizer.second_step(zero_grad=True)
+        else:
+            with torch.cuda.amp.autocast():
+                loss, output = _compute_loss(model, classifier, projector, criterion, images, labels, args)
 
-                    # use 'patchmix_cl' for augmentation
-                    if args.model == 'ast_bandaware':
-                        mix_images, labels_a, labels_b, lam, index, band_features_src, band_features_mix, band_importance = model(
-                            images, y=labels, patch_mix=True, time_domain=args.time_domain
-                        )
-                    else:
-                        mix_images, labels_a, labels_b, lam, index = model(images, y=labels, patch_mix=True, time_domain=args.time_domain)
-                    proj2 = projector(mix_images)
-                    loss += args.alpha * criterion[1](proj1, proj2, labels, labels_b, lam, index, args)
+            losses.update(loss.item(), bsz)
+            [acc1], _ = accuracy(output[:bsz], labels, topk=(1,))
+            top1.update(acc1[0], bsz)
 
-        losses.update(loss.item(), bsz)
-        [acc1], _ = accuracy(output[:bsz], labels, topk=(1,))
-        top1.update(acc1[0], bsz)
-
-        optimizer.zero_grad()
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
+            optimizer.zero_grad()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
     
         # measure elapsed time
         batch_time.update(time.time() - end)
@@ -493,6 +519,7 @@ def validate(val_loader, model, classifier, criterion, args, best_acc, best_mode
     losses = AverageMeter()
     top1 = AverageMeter()
     hits, counts = [0.0] * args.n_cls, [0.0] * args.n_cls
+    abn_total, abn_exact, abn_any = 0.0, 0.0, 0.0  # 双口径统计
 
     with torch.no_grad():
         end = time.time()
@@ -521,8 +548,17 @@ def validate(val_loader, model, classifier, criterion, args, best_acc, best_mode
                         hits[labels[idx].item()] += 1.0
                     elif labels[idx].item() != 0 and preds[idx].item() > 0:  # abnormal
                         hits[labels[idx].item()] += 1.0
+                if labels[idx].item() != 0:
+                    abn_total += 1.0
+                    if preds[idx].item() == labels[idx].item():
+                        abn_exact += 1.0
+                    if preds[idx].item() > 0:
+                        abn_any += 1.0
 
             sp, se, sc = get_score(hits, counts)
+            se4c = abn_exact / (abn_total + 1e-10) * 100
+            se2c = abn_any / (abn_total + 1e-10) * 100
+            sc4c, sc2c = (sp + se4c) / 2, (sp + se2c) / 2
 
             batch_time.update(time.time() - end)
             end = time.time()
@@ -540,7 +576,7 @@ def validate(val_loader, model, classifier, criterion, args, best_acc, best_mode
         best_acc = [sp, se, sc]
         best_model = [deepcopy(model.state_dict()), deepcopy(classifier.state_dict())]
 
-    print(' * S_p: {:.2f}, S_e: {:.2f}, Score: {:.2f} (Best S_p: {:.2f}, S_e: {:.2f}, Score: {:.2f})'.format(sp, se, sc, best_acc[0], best_acc[1], best_acc[-1]))
+    print(' * S_p: {:.2f}, S_e(4c): {:.2f}, Score(4c): {:.2f} | S_e(2c): {:.2f}, Score(2c): {:.2f} (Best: {:.2f}/{:.2f}/{:.2f})'.format(sp, se4c, sc4c, se2c, sc2c, best_acc[0], best_acc[1], best_acc[-1]))
     print(' * Acc@1 {top1.avg:.2f}'.format(top1=top1))
 
     return best_acc, best_model, save_bool

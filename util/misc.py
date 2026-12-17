@@ -70,10 +70,79 @@ def set_optimizer(args, optim_params=None, model=None):
         optimizer = optim.Adam(optim_params,
                                lr=args.learning_rate,
                                weight_decay=args.weight_decay)
+    elif args.optimizer == 'adamw':
+        optimizer = optim.AdamW(optim_params,
+                                lr=args.learning_rate,
+                                weight_decay=args.weight_decay)
     else:
         raise NotImplemented
 
     return optimizer
+
+
+def _get_base_optimizer_cls(args):
+    if args.optimizer == 'sgd':
+        return optim.SGD, dict(lr=args.learning_rate, momentum=args.momentum, weight_decay=args.weight_decay)
+    elif args.optimizer == 'adam':
+        return optim.Adam, dict(lr=args.learning_rate, weight_decay=args.weight_decay)
+    elif args.optimizer == 'adamw':
+        return optim.AdamW, dict(lr=args.learning_rate, weight_decay=args.weight_decay)
+    else:
+        raise NotImplemented
+
+
+class SAM(torch.optim.Optimizer):
+    """Sharpness-Aware Minimization（SAM 优化器）
+
+    用法：
+        base_cls, kwargs = _get_base_optimizer_cls(args)
+        optimizer = SAM(optim_params, base_cls, rho=args.sam_rho, **kwargs)
+
+    训练时用 first_step / second_step 两步更新替代 optimizer.step()：
+        loss.backward(); optimizer.first_step(zero_grad=True)
+        loss2.backward(); optimizer.second_step(zero_grad=True)
+    """
+    def __init__(self, params, base_optimizer, rho=0.05, adaptive=False, **kwargs):
+        assert rho >= 0.0, f"Invalid rho, should be non-negative: {rho}"
+        defaults = dict(rho=rho, adaptive=adaptive, **kwargs)
+        super(SAM, self).__init__(params, defaults)
+        self.base_optimizer = base_optimizer(self.param_groups, **kwargs)
+        self.param_groups = self.base_optimizer.param_groups
+
+    @torch.no_grad()
+    def first_step(self, zero_grad=False):
+        grad_norm = self._grad_norm()
+        for group in self.param_groups:
+            scale = group["rho"] / (grad_norm + 1e-12)
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                self.state[p]["old_p"] = p.data.clone()
+                e_w = (torch.pow(p, 2) if group["adaptive"] else 1.0) * p.grad * scale.to(p)
+                p.add_(e_w)
+        if zero_grad:
+            self.zero_grad()
+
+    @torch.no_grad()
+    def second_step(self, zero_grad=False):
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                p.data = self.state[p]["old_p"]
+        self.base_optimizer.step()
+        if zero_grad:
+            self.zero_grad()
+
+    @torch.no_grad()
+    def _grad_norm(self):
+        shared_device = self.param_groups[0]["params"][0].device
+        norm = torch.norm(torch.stack([
+            ((torch.abs(p) if group["adaptive"] else 1.0) * p.grad).norm(p=2).to(shared_device)
+            for group in self.param_groups for p in group["params"]
+            if p.grad is not None
+        ]), p=2)
+        return norm
 
 
 class MA:
