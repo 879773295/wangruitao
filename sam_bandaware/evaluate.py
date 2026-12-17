@@ -43,11 +43,17 @@ def evaluate(args):
     if not os.path.exists(args.model_path):
         raise FileNotFoundError(f"Model dosyası bulunamadı: {args.model_path}. Önce train.py çalıştırın.")
 
-    model = CustomAST(num_classes=4).to(DEVICE)
-    
-   
+    state_dict = torch.load(args.model_path, map_location=DEVICE)
+    # 兼容两种 checkpoint：四模块 BandAware（含 band_importance_estimator）vs 原版 CustomAST
+    if any(str(k).startswith('band_importance_estimator') for k in state_dict):
+        from src.model_bandaware import build_model
+        model = build_model(num_classes=4, use_same_band_mix=True, use_band_importance=True,
+                            use_freq_weighted_lam=True, use_bandcl=True).to(DEVICE)
+        print("ℹ️ checkpoint 为 BandAware（四模块）模型，自动切换加载。")
+    else:
+        model = CustomAST(num_classes=4).to(DEVICE)
+
     try:
-        state_dict = torch.load(args.model_path, map_location=DEVICE)
         model.load_state_dict(state_dict)
         print("✅ Model ağırlıkları başarıyla yüklendi.")
     except Exception as e:
@@ -69,10 +75,12 @@ def evaluate(args):
             
             if DEVICE.type == 'cuda':
                 with torch.amp.autocast('cuda'):
-                    logits = model(inputs)
+                    out = model(inputs)
+                    logits = out[0] if isinstance(out, tuple) else out
                     preds = torch.argmax(logits, dim=1)
             else:
-                logits = model(inputs)
+                out = model(inputs)
+                logits = out[0] if isinstance(out, tuple) else out
                 preds = torch.argmax(logits, dim=1)
 
             all_preds.extend(preds.cpu().numpy())
@@ -82,22 +90,19 @@ def evaluate(args):
     cm = confusion_matrix(all_targets, all_preds)
 
    
-    se_numerator = np.sum(cm[1:, 1:])  
-    se_denominator = np.sum(cm[1:, :]) 
-    se = se_numerator / se_denominator if se_denominator > 0 else 0
-
-  
-    sp_numerator = cm[0, 0]           
-    sp_denominator = np.sum(cm[0, :]) 
-    sp = sp_numerator / sp_denominator if sp_denominator > 0 else 0
-
-
+    # 双口径：4c=异常类对角线精确命中(Patch-Mix Eq.1)；2c=判成任一异常(2-class折叠)
+    se_denominator = np.sum(cm[1:, :])
+    se4 = np.diag(cm)[1:].sum() / se_denominator if se_denominator > 0 else 0
+    se = np.sum(cm[1:, 1:]) / se_denominator if se_denominator > 0 else 0
+    sp_denominator = np.sum(cm[0, :])
+    sp = cm[0, 0] / sp_denominator if sp_denominator > 0 else 0
+    score4 = (se4 + sp) / 2
     score = (se + sp) / 2
 
-    print(f"\n📊 Metrics:")
-    print(f"   Sensitivity (Se): {se:.4f} ({se*100:.2f}%)")
-    print(f"   Specificity (Sp): {sp:.4f} ({sp*100:.2f}%)")
-    print(f"   Score:            {score:.4f} ({score*100:.2f}%)")
+    print(f"\n📊 Metrics (dual convention):")
+    print(f"   S_p (shared):          {sp*100:.2f}%")
+    print(f"   S_e 4-class exact:     {se4*100:.2f}%   Score(4c): {score4*100:.2f}%")
+    print(f"   S_e 2-class abnormal:  {se*100:.2f}%   Score(2c): {score*100:.2f}%")
 
     if args.output_dir:
         print("\n🎨 Confusion Matrix Creating")
