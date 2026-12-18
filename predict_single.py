@@ -336,8 +336,18 @@ def evaluate_full_set(npz_path, split, model, classifier, margs, is_main_fmt, n_
 # 主流程
 # =====================================================================
 def parse_indices(spec):
-    """支持 '42' 或 '0,5,100' 形式的索引列表"""
-    return [int(s) for s in spec.split(',') if s.strip() != '']
+    """支持 '42'、'0,5,100'、'0-9'、'10-19,42' 形式的索引列表"""
+    out = []
+    for part in spec.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '-' in part:
+            a, b = part.split('-', 1)
+            out.extend(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    return out
 
 
 def main():
@@ -346,7 +356,11 @@ def main():
     ap.add_argument('--npz', default=None,
                     help='预处理 npz 路径（含 X_test/y_test 或 X_train/y_train）')
     ap.add_argument('--index', default=None,
-                    help='npz 样本索引，支持逗号分隔多条，如 42 或 0,5,100')
+                    help='指定批量测试：样本索引，支持 42 / 0,5,100 / 0-9 / 10-19,42')
+    ap.add_argument('--random', type=int, default=None, metavar='N',
+                    help='随机批量测试：从 npz 的 split 中随机抽取 N 条（与 --index 二选一）')
+    ap.add_argument('--seed', type=int, default=0,
+                    help='随机批量测试的随机种子（默认 0，可复现）')
     ap.add_argument('--split', default='test', choices=['test', 'train'],
                     help='取 npz 的 test 还是 train 部分（默认 test）')
     ap.add_argument('--wav', default=None, help='单条 wav 文件路径（与 --npz 二选一）')
@@ -390,18 +404,39 @@ def main():
 
     # ---------- 2. 准备输入样本 ----------
     samples = []   # 每项 (描述, 波形, 真实标签)
+    test_mode_txt = ''
     if args.npz:
-        if not args.index:
-            ap.error('--npz 模式需要 --index')
-        for idx in parse_indices(args.index):
-            wav, y_true = load_waveform(args.npz, args.split, idx)
+        if args.index is not None and args.random is not None:
+            ap.error('--index（指定批量）与 --random（随机批量）不能同时使用')
+        if args.index is None and args.random is None:
+            ap.error('--npz 模式需要 --index（指定批量）或 --random N（随机批量）')
+        data = np.load(args.npz)
+        key_x, key_y = f'X_{args.split}', f'y_{args.split}'
+        if key_x not in data:
+            raise KeyError(f'{args.npz} 里没有 {key_x}，可用键: {list(data.keys())}')
+        X_split, y_split = data[key_x], data[key_y]
+        n_total = len(y_split)
+        if args.random is not None:
+            k = min(args.random, n_total)
+            rng = np.random.default_rng(args.seed)
+            indices = sorted(rng.choice(n_total, size=k, replace=False).tolist())
+            test_mode_txt = f'随机批量测试：从 {args.split} 随机抽取 {k}/{n_total} 条 (seed={args.seed})'
+        else:
+            indices = parse_indices(args.index)
+            test_mode_txt = f'指定批量测试：--index {args.index}（{len(indices)} 条）'
+        for idx in indices:
+            wav = np.asarray(X_split[idx], dtype=np.float32)
+            y_true = int(y_split[idx]) if key_y in data else None
             desc_in = f'{os.path.basename(args.npz)} {args.split}[{idx}]'
             samples.append((desc_in, wav, y_true))
     elif args.wav:
         wav = load_wav_file(args.wav)
         samples.append((os.path.basename(args.wav), wav, args.true_label))
+        test_mode_txt = 'wav 单文件测试'
     else:
-        ap.error('需要 --npz --index 或 --wav 其中之一')
+        ap.error('需要 --npz (--index 或 --random) 或 --wav 其中之一')
+
+    print(f'测试方式:  {test_mode_txt}')
 
     # ---------- 3. 逐条推理 ----------
     n_correct, n_labeled = 0, 0

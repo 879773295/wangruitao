@@ -56,7 +56,9 @@ python predict_single.py --ckpt sam_bandaware/checkpoints/full/best_model.pth \
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `--ckpt PATH` | ✅ | checkpoint 路径，两种格式自动识别（见第 4 节） |
-| `--npz FILE --index N[,M,…]` | 二选一 | 从预处理 npz 取第 N 条；支持逗号分隔多条 |
+| `--npz FILE --index N[,M,…]` | 二选一 | 指定批量测试：从预处理 npz 取指定样本；支持 `42` / `0,5,100` / `0-9` / `10-19,42` |
+| `--random N` | 二选一 | 随机批量测试：从 npz 的 split 中随机抽取 N 条（与 `--index` 二选一） |
+| `--seed S` | | 随机批量测试的随机种子（默认 0，可复现） |
 | `--split test\|train` | | npz 取 test 还是 train 部分（默认 test） |
 | `--wav FILE` | 二选一 | 任意 wav 文件（自动 16k 重采样 + 8 秒整形） |
 | `--true-label N` | | wav 模式手动指定真实标签（可选） |
@@ -112,13 +114,40 @@ python predict_single.py --ckpt <ckpt> --wav test.wav --true-label 2
 任意 wav：自动重采样 16kHz，过长截断、过短循环补齐到 8 秒（与训练预处理一致）。
 真实标签可省略（显示"未知"）。
 
-### 4.3 一次测多条
+### 4.3 指定批量测试（`--index`）
+
+用索引指定要测哪些样本，支持单条、逗号列表、区间、混合：
 
 ```bash
+# 单条
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --index 42
+# 逗号列表
 python predict_single.py --ckpt <ckpt> --npz <file>.npz --index 0,5,100
+# 区间（0~9 共 10 条）
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --index 0-9
+# 混合：0~4、42、100~105
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --index 0-4,42,100-105
 ```
 
-多条时结尾自动汇总准确率。
+> 终端会打印：`测试方式: 指定批量测试：--index 0-9（10 条）`
+
+### 4.4 随机批量测试（`--random N`）
+
+从 npz 的 split（默认 test）中**随机抽取 N 条**（不放回抽样），便于快速估算模型性能：
+
+```bash
+# 随机抽 50 条，seed 默认 0（同一 seed 结果可复现）
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --random 50
+# 指定随机种子
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --random 50 --seed 42
+# 随机抽 100 条，并跳过全测试集评估（只跑抽样的 100 条，快）
+python predict_single.py --ckpt <ckpt> --npz <file>.npz --random 100 --no_full_eval
+```
+
+> 终端会打印：`测试方式: 随机批量测试：从 test 随机抽取 50/2756 条 (seed=0)`
+>
+> `--random` 与 `--index` 互斥（同时给出会报错），二选一。
+> 随机抽出的样本按索引升序输出；抽样数的上限是 split 总样本数。
 
 ---
 
