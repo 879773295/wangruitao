@@ -328,6 +328,7 @@ def main():
 
     # ---------- 3. 逐条推理 ----------
     n_correct, n_labeled = 0, 0
+    y_true_list, y_pred_list = [], []      # 用于汇总 Sp / Se / Score
     for desc_in, wav, y_true in samples:
         wav = fit_len(wav)   # 8s 整形（128000 采样点 @16kHz）
         print('\n' + '=' * 62)
@@ -361,6 +362,8 @@ def main():
             ok = (y_disp == pred)
             n_labeled += 1
             n_correct += ok
+            y_true_list.append(y_disp)
+            y_pred_list.append(pred)
             mark = '✅ 正确' if ok else '❌ 错误'
             print(f'真实标签:  {y_disp} ({name_of(y_disp)}) {note}')
             print(f'预测标签:  {pred} ({name_of(pred)})   {mark}')
@@ -372,9 +375,37 @@ def main():
             print(f'  {name_of(i):<16s} {p*100:6.2f}%  {bar}')
 
     # ---------- 4. 汇总 ----------
-    if n_labeled > 1:
+    if n_labeled > 0:
         print('\n' + '=' * 62)
-        print(f'汇总: {n_correct}/{n_labeled} 正确  (准确率 {n_correct/n_labeled*100:.2f}%)')
+        print(f'汇总: {n_correct}/{n_labeled} 正确  (Acc {n_correct/n_labeled*100:.2f}%)')
+
+        # Sp / Se / Score（双口径，与 evaluate.py 同公式）：
+        #   S_p          = 正常样本判为 Normal 的比例（正常类召回）
+        #   S_e(2c)      = 异常样本被判成任一异常类（2-class 折叠）
+        #   S_e(4c)      = 异常样本精确命中（Patch-Mix Eq.1）
+        #   Score(2c/4c) = (S_p + S_e) / 2
+        cm = np.zeros((n_cls, n_cls), dtype=np.int64)
+        for t, p in zip(y_true_list, y_pred_list):
+            if 0 <= t < n_cls and 0 <= p < n_cls:
+                cm[t, p] += 1
+
+        def _pct(x):
+            return f'{x:6.2f}%' if x is not None else '    N/A'
+
+        sp_den = int(cm[0].sum())
+        abn_den = int(cm[1:].sum()) if n_cls > 1 else 0
+        sp = cm[0, 0] / sp_den * 100 if sp_den > 0 else None
+        se2c = cm[1:, 1:].sum() / abn_den * 100 if abn_den > 0 else None
+        se4c = np.diag(cm)[1:].sum() / abn_den * 100 if abn_den > 0 else None
+        sc2c = (sp + se2c) / 2 if (sp is not None and se2c is not None) else None
+        sc4c = (sp + se4c) / 2 if (sp is not None and se4c is not None) else None
+
+        print(f'S_p (shared):         {_pct(sp)}')
+        if n_cls <= 2:
+            print(f'S_e:                  {_pct(se2c)}   Score: {_pct(sc2c)}')
+        else:
+            print(f'S_e 4-class exact:    {_pct(se4c)}   Score(4c): {_pct(sc4c)}')
+            print(f'S_e 2-class abnormal: {_pct(se2c)}   Score(2c): {_pct(sc2c)}')
 
 
 if __name__ == '__main__':
