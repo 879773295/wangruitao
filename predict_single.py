@@ -228,11 +228,22 @@ def fit_len(wav, target=128000):
     return np.tile(wav, reps)[:target]
 
 
+_PROCESSOR = None
+
+
+def get_processor():
+    """ASTFeatureExtractor 单例（全测试集评估时避免重复加载）"""
+    global _PROCESSOR
+    if _PROCESSOR is None:
+        from transformers import ASTFeatureExtractor
+        _PROCESSOR = ASTFeatureExtractor.from_pretrained(
+            'MIT/ast-finetuned-audioset-10-10-0.4593')
+    return _PROCESSOR
+
+
 def preprocess_bare(wav, device):
     """HF-AST 波形流水线（与 src/dataset.py 的 ASTDataset 一致）"""
-    from transformers import ASTFeatureExtractor
-    processor = ASTFeatureExtractor.from_pretrained(
-        'MIT/ast-finetuned-audioset-10-10-0.4593')
+    processor = get_processor()
     inputs = processor(wav, sampling_rate=16000, return_tensors='pt')
     return inputs.input_values.to(device)          # (1, seq_len)
 
@@ -255,6 +266,70 @@ def preprocess_main(wav, args, device):
     ])
     x = transform(image).unsqueeze(0)              # (1, 1, h, w)
     return x.to(device)
+
+
+def _forward_batch(xb, model, classifier, is_main_fmt):
+    """单批前向 → logits (B, C)"""
+    if is_main_fmt:
+        feats = model(xb)
+        if isinstance(feats, tuple):
+            feats = feats[0]
+        return classifier(feats)
+    out = model(xb)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def score_lines(y_true, y_pred, n_cls):
+    """
+    Sp/Se/Score 双口径文本行（与 evaluate.py 同公式）：
+      S_p          = 正常样本判为 Normal 的比例（正常类召回）
+      S_e(2c)      = 异常样本被判成任一异常类（2-class 折叠）
+      S_e(4c)      = 异常样本精确命中（Patch-Mix Eq.1）
+      Score(2c/4c) = (S_p + S_e) / 2
+    正常或异常样本缺失时返回 None（该口径无定义）。
+    """
+    cm = np.zeros((n_cls, n_cls), dtype=np.int64)
+    for t, p in zip(y_true, y_pred):
+        if 0 <= t < n_cls and 0 <= p < n_cls:
+            cm[t, p] += 1
+    sp_den = int(cm[0].sum())
+    abn_den = int(cm[1:].sum()) if n_cls > 1 else 0
+    if sp_den == 0 or abn_den == 0:
+        return None
+    sp = cm[0, 0] / sp_den * 100
+    se2c = cm[1:, 1:].sum() / abn_den * 100
+    se4c = np.diag(cm)[1:].sum() / abn_den * 100
+    lines = [f'S_p (shared):         {sp:6.2f}%']
+    if n_cls <= 2:
+        lines.append(f'S_e:                  {se2c:6.2f}%   Score: {(sp + se2c) / 2:6.2f}%')
+    else:
+        lines.append(f'S_e 4-class exact:    {se4c:6.2f}%   Score(4c): {(sp + se4c) / 2:6.2f}%')
+        lines.append(f'S_e 2-class abnormal: {se2c:6.2f}%   Score(2c): {(sp + se2c) / 2:6.2f}%')
+    return lines
+
+
+def evaluate_full_set(npz_path, split, model, classifier, margs, is_main_fmt, n_cls,
+                      device, batch_size=16):
+    """在整个 split 上批量推理（与 evaluate.py 同口径），返回 (y_true, y_pred)"""
+    data = np.load(npz_path)
+    X = data[f'X_{split}']
+    y = np.asarray(data[f'y_{split}'], dtype=np.int64)
+    n = len(y)
+    preds = np.zeros(n, dtype=np.int64)
+    with torch.no_grad():
+        for s in range(0, n, batch_size):
+            e = min(s + batch_size, n)
+            xs = []
+            for i in range(s, e):
+                wav = fit_len(np.asarray(X[i], dtype=np.float32))
+                xs.append(preprocess_main(wav, margs, device) if is_main_fmt
+                          else preprocess_bare(wav, device))
+            xb = torch.cat(xs, dim=0)
+            logits = _forward_batch(xb, model, classifier, is_main_fmt)
+            preds[s:e] = logits.argmax(dim=1).cpu().numpy()
+    if n_cls == 2:   # 4 类真实标签折叠为 normal/abnormal
+        y = np.where(y > 0, 1, 0)
+    return y, preds
 
 
 # =====================================================================
@@ -280,6 +355,8 @@ def main():
     ap.add_argument('--class-names', nargs='+', default=None,
                     help='覆盖类别名列表（默认按类别数自动选择）')
     ap.add_argument('--device', default=None, help="cuda / cpu（默认自动）")
+    ap.add_argument('--no_full_eval', action='store_true',
+                    help='跳过全测试集指标评估（--npz 模式默认会评估整个 split 输出 Sp/Se/Score）')
     args = ap.parse_args()
 
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
@@ -336,16 +413,8 @@ def main():
         print('-' * 62)
 
         with torch.no_grad():
-            if is_main_fmt:
-                x = preprocess_main(wav, margs, device)
-                feats = model(x)
-                if isinstance(feats, tuple):
-                    feats = feats[0]
-                logits = classifier(feats)
-            else:
-                x = preprocess_bare(wav, device)
-                out = model(x)
-                logits = out[0] if isinstance(out, tuple) else out
+            x = preprocess_main(wav, margs, device) if is_main_fmt else preprocess_bare(wav, device)
+            logits = _forward_batch(x, model, classifier, is_main_fmt)
             probs = F.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
 
         pred = int(probs.argmax())
@@ -374,38 +443,26 @@ def main():
             bar = '█' * int(round(p * 20))
             print(f'  {name_of(i):<16s} {p*100:6.2f}%  {bar}')
 
-    # ---------- 4. 汇总 ----------
+    # ---------- 4. 选中样本汇总 ----------
     if n_labeled > 0:
         print('\n' + '=' * 62)
-        print(f'汇总: {n_correct}/{n_labeled} 正确  (Acc {n_correct/n_labeled*100:.2f}%)')
+        print(f'选中样本: {n_correct}/{n_labeled} 正确  (Acc {n_correct/n_labeled*100:.2f}%)')
+        lines = score_lines(y_true_list, y_pred_list, n_cls)
+        if lines:   # 选中样本同时含正常/异常样本时才打印（单条无法计算）
+            print('\n'.join(lines))
 
-        # Sp / Se / Score（双口径，与 evaluate.py 同公式）：
-        #   S_p          = 正常样本判为 Normal 的比例（正常类召回）
-        #   S_e(2c)      = 异常样本被判成任一异常类（2-class 折叠）
-        #   S_e(4c)      = 异常样本精确命中（Patch-Mix Eq.1）
-        #   Score(2c/4c) = (S_p + S_e) / 2
-        cm = np.zeros((n_cls, n_cls), dtype=np.int64)
-        for t, p in zip(y_true_list, y_pred_list):
-            if 0 <= t < n_cls and 0 <= p < n_cls:
-                cm[t, p] += 1
-
-        def _pct(x):
-            return f'{x:6.2f}%' if x is not None else '    N/A'
-
-        sp_den = int(cm[0].sum())
-        abn_den = int(cm[1:].sum()) if n_cls > 1 else 0
-        sp = cm[0, 0] / sp_den * 100 if sp_den > 0 else None
-        se2c = cm[1:, 1:].sum() / abn_den * 100 if abn_den > 0 else None
-        se4c = np.diag(cm)[1:].sum() / abn_den * 100 if abn_den > 0 else None
-        sc2c = (sp + se2c) / 2 if (sp is not None and se2c is not None) else None
-        sc4c = (sp + se4c) / 2 if (sp is not None and se4c is not None) else None
-
-        print(f'S_p (shared):         {_pct(sp)}')
-        if n_cls <= 2:
-            print(f'S_e:                  {_pct(se2c)}   Score: {_pct(sc2c)}')
-        else:
-            print(f'S_e 4-class exact:    {_pct(se4c)}   Score(4c): {_pct(sc4c)}')
-            print(f'S_e 2-class abnormal: {_pct(se2c)}   Score(2c): {_pct(sc2c)}')
+    # ---------- 5. 全测试集指标（与 evaluate.py 同口径）----------
+    if args.npz and not args.no_full_eval:
+        print('\n' + '=' * 62)
+        print(f'全测试集评估: {os.path.basename(args.npz)} {args.split}  (批量推理中...)')
+        y_all, p_all = evaluate_full_set(args.npz, args.split, model, classifier, margs,
+                                         is_main_fmt, n_cls, device)
+        n_all = len(y_all)
+        acc_all = float((y_all == p_all).mean() * 100) if n_all else 0.0
+        print(f'样本数: {n_all}    Acc: {acc_all:.2f}%')
+        lines = score_lines(y_all, p_all, n_cls)
+        if lines:
+            print('\n'.join(lines))
 
 
 if __name__ == '__main__':

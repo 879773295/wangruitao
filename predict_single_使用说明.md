@@ -62,6 +62,7 @@ python predict_single.py --ckpt sam_bandaware/checkpoints/full/best_model.pth \
 | `--true-label N` | | wav 模式手动指定真实标签（可选） |
 | `--class-names a b c …` | | 覆盖类别名（默认按类别数自动选择） |
 | `--device cuda\|cpu` | | 默认自动（有 GPU 用 cuda） |
+| `--no_full_eval` | | 跳过全测试集指标评估（`--npz` 模式默认自动评估整个 split 输出 Sp/Se/Score） |
 
 ---
 
@@ -98,6 +99,9 @@ python predict_single.py --ckpt <ckpt> \
 | `sam_bandaware_sprsound/sprsound_data.npz` | SPRSound 记录级 | 5 类（Normal/DAS/CAS/CAS&DAS/Poor Quality） |
 
 main.py 格式的 checkpoint 也可以配 npz（ICBHI 波形经 fbank 流水线送入）。
+
+> `--npz` 模式结尾会自动对整个 split 跑一遍全测试集评估，输出 Sp/Se/Score
+> （单条样本本身算不出这些指标）；全量推理约 1 分钟，可用 `--no_full_eval` 跳过。
 
 ### 4.2 wav 文件
 
@@ -158,15 +162,33 @@ python predict_single.py --ckpt <ckpt> --wav test.wav --true-label 2
 | 置信度 | 预测类别的 softmax 概率 |
 | 各类概率 | 全部类别的概率条形图 |
 
-结尾汇总输出（任意条数均输出，含 Sp / Se / Score 双口径）：
+结尾输出两块汇总：
+
+**① 选中样本汇总**
 
 ```
 ==============================================================
-汇总: 10/12 正确  (Acc 83.33%)
-S_p (shared):          33.33%
-S_e 4-class exact:    100.00%   Score(4c):  66.67%
-S_e 2-class abnormal: 100.00%   Score(2c):  66.67%
+选中样本: 1/1 正确  (Acc 100.00%)
 ```
+
+选中样本里同时包含正常和异常样本时，还会附加该子集的 Sp/Se/Score；
+只有单一类别（例如只选了一条异常样本）时不打印（该子集指标无定义）。
+
+**② 全测试集指标（`--npz` 模式自动执行，与 `evaluate.py` 同口径）**
+
+对整个 split（如 ICBHI `X_test` 2756 条）批量推理后输出：
+
+```
+==============================================================
+全测试集评估: icbhi_ast_16k_8s_metadata.npz test  (批量推理中...)
+样本数: 2756    Acc: 40.71%
+S_p (shared):          23.62%
+S_e 4-class exact:     63.64%   Score(4c):  43.63%
+S_e 2-class abnormal:  92.52%   Score(2c):  58.07%
+```
+
+> 单条样本无法算 Sp/Se/Score（缺少另一类样本），所以 `--npz` 模式会自动跑一遍
+> 全测试集来给出真实指标。不想等（全量推理约 1 分钟）可加 `--no_full_eval` 跳过。
 
 | 指标 | 含义 |
 |---|---|
@@ -176,7 +198,7 @@ S_e 2-class abnormal: 100.00%   Score(2c):  66.67%
 | `Score(2c/4c)` | `(S_p + S_e) / 2` |
 | `Acc` | 全部样本正确率 |
 
-分母为 0 的项（如批次里没有正常样本时的 S_p）显示 `N/A`；2 类模型只输出单口径 `S_e / Score`。
+2 类模型只输出单口径 `S_e / Score`；wav 模式无全测试集，只输出选中样本 Acc。
 
 ---
 
